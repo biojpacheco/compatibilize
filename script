@@ -1,0 +1,169 @@
+### COMPATIBILIZAR ARCHIVOS AUDIOMOTH ###
+
+library(tuneR)
+library(future.apply)
+library(progressr)
+
+# 1. DEFINIR RUTAS Y NÚCLEOS
+proyecto   <- "Tu/carpeta/de/proyecto"
+input_dir  <- "Carpeta/donde/guardas/tus/audios"
+output_dir <- "D:/Proyectos_Consult/ERIC/comp"
+n_nucleos  <- 8
+
+# Normalizar rutas
+input_norm  <- normalizePath(input_dir, winslash = "/", mustWork = TRUE)
+output_norm <- normalizePath(output_dir, winslash = "/", mustWork = FALSE)
+
+# 2. LISTAR ARCHIVOS RECURSIVAMENTE
+archivos <- list.files(
+  path = input_norm,
+  pattern = "\\.wav$",
+  full.names = TRUE,
+  recursive = TRUE,
+  ignore.case = TRUE
+)
+
+cat("Archivos WAV encontrados:", length(archivos), "\n")
+if (length(archivos) == 0) stop("No se encontraron archivos WAV en la ruta ni en sus subcarpetas.")
+
+# 3. PRE-CREAR TODAS LAS SUBCARPETAS ANTES DE PARALELIZAR
+# (Evita conflictos si 2 núcleos intentan crear la misma carpeta al mismo milisegundo)
+archivos_norm  <- normalizePath(archivos, winslash = "/", mustWork = TRUE)
+rutas_relativas <- sub(paste0("^", input_norm, "/?"), "", archivos_norm)
+destinos       <- file.path(output_norm, rutas_relativas)
+carpetas_dest  <- unique(dirname(destinos))
+
+for (carp in carpetas_dest) {
+  if (!dir.exists(carp)) {
+    dir.create(carp, recursive = TRUE, showWarnings = FALSE)
+  }
+}
+
+# 4. FUNCIONES AUXILIARES DE ESCRITURA Y VERIFICACIÓN
+guardar_pcm16 <- function(wav, destino) {
+  if (wav@bit != 16) stop("El archivo no es de 16 bits (es de ", wav@bit, " bits).")
+  if (wav@stereo) stop("El archivo es estéreo; este flujo requiere WAV mono.")
+  
+  frecuencia  <- as.integer(wav@samp.rate)
+  muestras    <- as.integer(wav@left)
+  datos_bytes <- length(muestras) * 2
+  
+  if (datos_bytes > 2147483600) stop("Archivo demasiado grande (> 2 GB).")
+  
+  con <- file(destino, open = "wb")
+  on.exit(close(con))
+  
+  writeBin(charToRaw("RIFF"), con)
+  writeBin(as.integer(36 + datos_bytes), con, size = 4, endian = "little")
+  writeBin(charToRaw("WAVE"), con)
+  writeBin(charToRaw("fmt "), con)
+  writeBin(as.integer(16), con, size = 4, endian = "little")
+  writeBin(as.integer(1), con, size = 2, endian = "little")
+  writeBin(as.integer(1), con, size = 2, endian = "little")
+  writeBin(frecuencia, con, size = 4, endian = "little")
+  writeBin(as.integer(frecuencia * 2), con, size = 4, endian = "little")
+  writeBin(as.integer(2), con, size = 2, endian = "little")
+  writeBin(as.integer(16), con, size = 2, endian = "little")
+  writeBin(charToRaw("data"), con)
+  writeBin(as.integer(datos_bytes), con, size = 4, endian = "little")
+  writeBin(muestras, con, size = 2, endian = "little")
+}
+
+verificar_pcm <- function(ruta) {
+  con <- file(ruta, "rb")
+  on.exit(close(con))
+  seek(con, where = 20, origin = "start")
+  readBin(con, integer(), n = 1, size = 2, signed = FALSE, endian = "little")
+}
+
+# 5. FUNCIÓN DE PROCESAMIENTO INDIVIDUAL (Aislada para cada núcleo)
+procesar_archivo <- function(idx, archivos_norm, destinos, rutas_relativas) {
+  archivo_actual <- archivos_norm[idx]
+  destino_actual <- destinos[idx]
+  ruta_rel       <- rutas_relativas[idx]
+  
+  tryCatch({
+    wav <- tuneR::readWave(archivo_actual)
+    
+    aviso <- if (wav@samp.rate != 384000) {
+      paste0("Frecuencia distinta de 384 kHz (", wav@samp.rate, " Hz)")
+    } else {
+      NA_character_
+    }
+    
+    guardar_pcm16(wav, destino_actual)
+    
+    if (verificar_pcm(destino_actual) != 1) {
+      stop("La salida no tiene código PCM convencional (1).")
+    }
+    
+    esperado <- 44 + length(wav@left) * 2
+    real     <- file.info(destino_actual)$size
+    if (is.na(real) || real != esperado) {
+      stop("Tamaño de archivo WAV resultante no coincide con el esperado.")
+    }
+    
+    data.frame(
+      archivo = ruta_rel,
+      estado = "OK",
+      detalle = ifelse(is.na(aviso), paste0(wav@samp.rate, " Hz | 16-bit PCM"), aviso),
+      stringsAsFactors = FALSE
+    )
+    
+  }, error = function(e) {
+    data.frame(
+      archivo = ruta_rel,
+      estado = "ERROR",
+      detalle = conditionMessage(e),
+      stringsAsFactors = FALSE
+    )
+  })
+}
+
+# 6. EJECUCIÓN EN PARALELO CON BARRA DE PROGRESO
+tiempo_inicio <- Sys.time()
+cat("Iniciando procesamiento en paralelo con", n_nucleos, "núcleos...\n")
+
+# Levantar los 8 workers en segundo plano
+plan(multisession, workers = n_nucleos)
+on.exit(plan(sequential), add = TRUE) # Liberar RAM y núcleos al terminar o si hay interrupción
+
+handlers(global = TRUE)
+handlers("txtprogressbar")
+
+with_progress({
+  p <- progressor(along = archivos_norm)
+  
+  resultados_lista <- future_lapply(
+    seq_along(archivos_norm),
+    function(i) {
+      res <- procesar_archivo(i, archivos_norm, destinos, rutas_relativas)
+      p() # Avanza la barra de progreso
+      res
+    },
+    future.seed = TRUE
+  )
+})
+
+# Consolidar reporte
+reporte_df <- do.call(rbind, resultados_lista)
+correctos  <- sum(reporte_df$estado == "OK")
+errores_df <- reporte_df[reporte_df$estado == "ERROR", ]
+tiempo_fin <- Sys.time()
+
+# 7. RESUMEN FINAL Y LOG DE ERRORES
+cat("\n=========================================\n")
+cat("COMPATIBILIZACIÓN PARALELA FINALIZADA\n")
+cat("Tiempo total:    ", round(difftime(tiempo_fin, tiempo_inicio, units = "mins"), 2), "minutos\n")
+cat("Total procesados:", nrow(reporte_df), "\n")
+cat("Correctos:       ", correctos, "\n")
+cat("Errores:         ", nrow(errores_df), "\n")
+cat("Carpeta salida:  ", output_norm, "\n")
+cat("=========================================\n")
+
+# Si hubo algún archivo corrupto o con error, mostrar exactamente cuáles fueron
+if (nrow(errores_df) > 0) {
+  cat("\nDetalle de archivos con error:\n")
+  print(errores_df, row.names = FALSE)
+}
+
